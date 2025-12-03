@@ -1,5 +1,6 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
+from collections import defaultdict, deque 
 from gpa_courses import (
     Course, Semester, Year,
     cumulative_gpa, cumulative_hours, semester_hours, stem_gpa, upper_division_gpa, year_hours
@@ -89,11 +90,11 @@ def select_semester(event):
 
     # --- Calculate Semester GPA ---
     sem_gpa = current_sem.gpa()
-    label_sem_gpa.config(text=f"Semester GPA: {sem_gpa:.3f}")
+    label_sem_gpa.config(text=f"Semester GPA: {sem_gpa:.4f}")
 
     # --- Calculate Year GPA ---
     yr_gpa = current_year.year_gpa()
-    label_year_gpa.config(text=f"Year GPA: {yr_gpa:.3f}")
+    label_year_gpa.config(text=f"Year GPA: {yr_gpa:.4f}")
 
     # --- Calculate Semester Hours ---
     sh = semester_hours(current_sem)
@@ -260,14 +261,12 @@ def calculate_gpas():
     label_upper.config(text=f"Upper Division GPA: {upper:.4f}")
     label_cum_hours.config(text=f"Cumulative Hours: {ch}")
 
-
-
 # ------------------------------
 # GUI SETUP
 # ------------------------------
 
 root = tk.Tk()
-root.title("UT Austin GPA Calculator")
+root.title("UT Austin GPA Calculator & Course Planner")
 root.geometry("900x600")
 
 # ---------------- YEAR FRAME ----------------
@@ -344,6 +343,11 @@ btn_undo.pack(side=tk.LEFT, padx=10)
 btn_calc = tk.Button(button_frame, text="Calculate GPAs", command=calculate_gpas)
 btn_calc.pack(side=tk.LEFT, padx=10)
 
+btn_open_planner = tk.Button(button_frame, text="Open Course Planner",
+                             command=lambda: CoursePlannerWindow(root))
+btn_open_planner.pack(side=tk.LEFT, padx=10)
+
+
 # ---------------- GPA OUTPUT ----------------
 gpa_frame = tk.Frame(root)
 gpa_frame.pack(fill=tk.X, pady=10)
@@ -379,5 +383,371 @@ label_stem.pack(anchor="e")
 
 label_upper = tk.Label(gpa_right, text="Upper Division GPA: ---", font=("Arial", 12))
 label_upper.pack(anchor="e")
+
+class CoursePlannerWindow(tk.Toplevel):
+    def __init__(self, master):
+        super().__init__(master)
+        self.title("Course Planner")
+        self.geometry("800x520")
+
+        # Planner Data
+        self.courses = {}   # planned future courses: course_name -> hours
+        self.prereqs = {}   # course_name -> [prereq, ...]   (AND)
+        self.coreqs = {}    # course_name -> [coreq, ...]    (AND, metadata only)
+
+        # Gather already-completed courses from GPA tracker
+        self.taken = set()
+        for yr in school.values():
+            for sem in yr.semesters.values():
+                for c in sem.courses:
+                    self.taken.add(c.name.upper())
+
+        self.build_ui()
+        self.refresh_course_list()
+        self.refresh_taken_box()
+
+    # -------------------------------------------------------------------------
+    # BUILD UI
+    # -------------------------------------------------------------------------
+    def build_ui(self):
+        # LEFT: planned future courses + controls
+        left = tk.Frame(self)
+        left.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=10)
+
+        tk.Label(left, text="Planned FUTURE Courses:", font=("Arial", 12, "bold")).pack()
+
+        self.course_list = tk.Listbox(left, width=35, height=18)
+        self.course_list.pack(pady=5)
+
+        tk.Button(left, text="Add Planned Course", command=self.add_course_popup).pack(pady=3)
+        tk.Button(left, text="Delete Planned Course", command=self.delete_course).pack(pady=3)
+        tk.Button(left, text="Manage Prereqs/Coreqs", command=self.edit_reqs_popup).pack(pady=3)
+
+        # RIGHT: taken courses, topo/semesters, send to main
+        right = tk.Frame(self)
+        right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        # Top: already-taken list
+        taken_frame = tk.LabelFrame(right, text="Already TAKEN (from GPA schedule)", padx=5, pady=5)
+        taken_frame.pack(fill=tk.X)
+
+        self.taken_box = tk.Text(taken_frame, height=5, width=40, wrap="word")
+        self.taken_box.pack(fill=tk.X)
+
+        # Middle: actions
+        tk.Button(right, text="Topological Order (Future Only)",
+                  command=self.topo_sort).pack(fill=tk.X, pady=4)
+
+        tk.Button(right, text="Generate ≤17 Hour Semesters",
+                  command=self.semester_sort).pack(fill=tk.X, pady=4)
+
+        tk.Button(right, text="Send Selected Planned Course → Main Schedule",
+                  command=self.send_to_main).pack(fill=tk.X, pady=10)
+
+        # Bottom: output
+        self.output = tk.Text(right, wrap="word")
+        self.output.pack(fill=tk.BOTH, expand=True)
+
+    # -------------------------------------------------------------------------
+    # TAKEN BOX
+    # -------------------------------------------------------------------------
+    def refresh_taken_box(self):
+        """Show all courses already taken in the main GPA schedule."""
+        self.taken_box.delete("1.0", tk.END)
+        if not self.taken:
+            self.taken_box.insert("end", "None yet — add courses in the GPA section first.\n")
+            return
+        self.taken_box.insert("end", "These will automatically satisfy prereqs:\n\n")
+        for name in sorted(self.taken):
+            self.taken_box.insert("end", f"- {name}\n")
+
+    # -------------------------------------------------------------------------
+    # ADD PLANNED COURSE
+    # -------------------------------------------------------------------------
+    def add_course_popup(self):
+        win = tk.Toplevel(self)
+        win.title("Add Planned Course")
+        win.geometry("360x130")
+
+        tk.Label(win, text="Course Name (e.g., BIO 311C):").pack(anchor="w", padx=8, pady=(8, 2))
+        entry_name = tk.Entry(win, width=40)
+        entry_name.pack(padx=8)
+
+        def save():
+            name = entry_name.get().strip()
+            if not name:
+                messagebox.showerror("Error", "Course name required.")
+                return
+
+            # Use Course class to determine hours (same logic as GPA) :contentReference[oaicite:1]{index=1}
+            try:
+                temp = Course(name, "CR")   # CR so it doesn't affect GPA
+                hrs = temp.hours
+            except Exception:
+                hrs = 3  # safe fallback
+
+            name = name.upper()
+            self.courses[name] = hrs
+            self.prereqs.setdefault(name, [])
+            self.coreqs.setdefault(name, [])
+
+            win.destroy()
+            self.refresh_course_list()
+
+        tk.Button(win, text="Add", command=save).pack(pady=8)
+
+    # -------------------------------------------------------------------------
+    # DELETE PLANNED COURSE
+    # -------------------------------------------------------------------------
+    def delete_course(self):
+        sel = self.course_list.curselection()
+        if not sel:
+            return
+        name = self.course_list.get(sel[0])
+        if name in self.courses:
+            del self.courses[name]
+        if name in self.prereqs:
+            del self.prereqs[name]
+        if name in self.coreqs:
+            del self.coreqs[name]
+        self.refresh_course_list()
+
+    # -------------------------------------------------------------------------
+    # REFRESH LISTBOX
+    # -------------------------------------------------------------------------
+    def refresh_course_list(self):
+        self.course_list.delete(0, tk.END)
+        for name in sorted(self.courses.keys()):
+            hrs = self.courses[name]
+            self.course_list.insert(tk.END, f"{name}")
+
+    # -------------------------------------------------------------------------
+    # EDIT PREREQS/COREQS
+    # -------------------------------------------------------------------------
+    def edit_reqs_popup(self):
+        sel = self.course_list.curselection()
+        if not sel:
+            messagebox.showerror("Error", "Select a planned course first.")
+            return
+
+        cname = self.course_list.get(sel[0])
+
+        win = tk.Toplevel(self)
+        win.title(f"Requirements for {cname}")
+        win.geometry("400x230")
+
+        tk.Label(win, text=f"Prereqs for {cname} (comma separated):").pack(anchor="w", padx=8, pady=(8, 2))
+        entry_pr = tk.Entry(win, width=45)
+        entry_pr.pack(padx=8)
+
+        tk.Label(win, text=f"Coreqs for {cname} (comma separated):").pack(anchor="w", padx=8, pady=(8, 2))
+        entry_co = tk.Entry(win, width=45)
+        entry_co.pack(padx=8)
+
+        # prefill if exist
+        existing_p = self.prereqs.get(cname, [])
+        existing_c = self.coreqs.get(cname, [])
+        entry_pr.insert(0, ", ".join(existing_p))
+        entry_co.insert(0, ", ".join(existing_c))
+
+        def save():
+            pr_text = entry_pr.get().strip()
+            co_text = entry_co.get().strip()
+
+            if pr_text:
+                reqs = [x.strip().upper() for x in pr_text.split(",") if x.strip()]
+            else:
+                reqs = []
+            if co_text:
+                cores = [x.strip().upper() for x in co_text.split(",") if x.strip()]
+            else:
+                cores = []
+
+            self.prereqs[cname] = reqs
+            self.coreqs[cname] = cores
+            win.destroy()
+
+        tk.Button(win, text="Save", command=save).pack(pady=10)
+
+    # -------------------------------------------------------------------------
+    # TOPOLOGICAL SORT (future-only, but aware of taken prereqs)
+    # -------------------------------------------------------------------------
+    def topo_sort(self):
+        # 1. Collect taken again in case user added more courses after opening planner
+        taken = set()
+        for yr in school.values():
+            for sem in yr.semesters.values():
+                for course_obj in sem.courses:
+                    taken.add(course_obj.name.upper())
+
+        # 2. Initialize indegree ONLY for planned courses
+        indegree = {c: 0 for c in self.courses}
+        graph = defaultdict(list)
+        missing_prereqs = set()
+
+        # 3. Build graph respecting taken courses
+        for course in self.courses:
+            for pre in self.prereqs.get(course, []):
+                pre = pre.upper()
+                if pre in taken:
+                    continue  # prereq already satisfied by taken course
+                if pre in self.courses:
+                    graph[pre].append(course)
+                    indegree[course] += 1
+                else:
+                    missing_prereqs.add((course, pre))
+
+        # 4. Topological sort
+        ready = deque([c for c in self.courses if indegree[c] == 0])
+        order = []
+
+        while ready:
+            c = ready.popleft()
+            order.append(c)
+            for nxt in graph.get(c, []):
+                indegree[nxt] -= 1
+                if indegree[nxt] == 0:
+                    ready.append(nxt)
+
+        # 5. Output
+        self.output.delete("1.0", tk.END)
+
+        if missing_prereqs:
+            self.output.insert("end", "⚠ Missing prerequisites (not taken & not in planner):\n\n")
+            for course, pre in missing_prereqs:
+                self.output.insert("end", f"- {course} requires {pre}\n")
+            self.output.insert("end", "\n")
+
+        self.output.insert("end", "Topological Order (future courses only):\n\n")
+        for c in order:
+            hrs = self.courses.get(c, "?")
+            prs = self.prereqs.get(c, [])
+            self.output.insert("end", f"- {c} ({hrs} hrs), prereqs: {', '.join(prs) if prs else 'none'}\n")
+
+    # -------------------------------------------------------------------------
+    # SEMESTER GROUPING (≤17 hours), taken-aware
+    # -------------------------------------------------------------------------
+    def semester_sort(self):
+        # 1) collect taken (completed) courses from main GPA tracker
+        taken = set()
+        for yr in school.values():
+            for sem in yr.semesters.values():
+                for course_obj in sem.courses:
+                    taken.add(course_obj.name.upper())
+
+        # 2) indegree only for planned nodes
+        indegree = {c: 0 for c in self.courses}
+        graph = defaultdict(list)
+        missing_prereqs = set()
+
+        # 3) build edges: only count prereqs that are planned (ignore taken)
+        for course in self.courses:
+            for pre in self.prereqs.get(course, []):
+                pre = pre.upper()
+                if pre in taken:
+                    continue       # satisfied already
+                if pre in self.courses:
+                    graph[pre].append(course)
+                    indegree[course] += 1
+                else:
+                    missing_prereqs.add((course, pre))
+
+        # 4) ready queue = planned courses whose unsatisfied prereqs == 0
+        ready = deque([c for c in self.courses if indegree[c] == 0])
+
+        nodes = set(self.courses.keys())
+        remaining = set(nodes)
+        max_hours = 17
+        semesters = []
+
+        while remaining:
+            sem_list = []
+            sem_hours = 0
+
+            # snapshot of currently ready courses
+            snapshot = list(ready)
+            for c in snapshot:
+                hrs = self.courses.get(c, 3)
+                if sem_hours + hrs <= max_hours:
+                    sem_list.append(c)
+                    sem_hours += hrs
+                    try:
+                        ready.remove(c)
+                    except ValueError:
+                        pass
+
+            if not sem_list:
+                # nothing fit → force one course in to avoid infinite loop
+                if ready:
+                    c = ready.popleft()
+                    sem_list = [c]
+                    sem_hours = self.courses.get(c, 3)
+                else:
+                    # no ready courses at all → pick some remaining node
+                    c = next(iter(remaining))
+                    sem_list = [c]
+                    sem_hours = self.courses.get(c, 3)
+
+            # mark completed and unlock neighbors
+            for c in sem_list:
+                if c in remaining:
+                    remaining.remove(c)
+                for nbr in graph.get(c, []):
+                    indegree[nbr] -= 1
+                    if indegree[nbr] == 0 and nbr in remaining:
+                        ready.append(nbr)
+
+            semesters.append((sem_list, sem_hours))
+
+        # 5) display plan
+        self.output.delete("1.0", tk.END)
+        if missing_prereqs:
+            self.output.insert("end", "⚠ Missing prerequisites (not in planner & not already taken):\n\n")
+            for course, pre in missing_prereqs:
+                self.output.insert("end", f"- {course} requires {pre}\n")
+            self.output.insert("end", "\n")
+
+        self.output.insert("end", "Semester Plan (≤17 hrs):\n\n")
+        for i, (sem, hrs) in enumerate(semesters, 1):
+            self.output.insert("end", f"Semester {i} — {hrs} hours\n")
+            for c in sem:
+                prs = self.prereqs.get(c, [])
+                cos = self.coreqs.get(c, [])
+                self.output.insert(
+                    "end",
+                    f"   - {c} ({self.courses.get(c, '?')} hrs)  "
+                    f"prereqs: {', '.join(prs) if prs else 'none'}; "
+                    f"coreqs: {', '.join(cos) if cos else 'none'}\n"
+                )
+            self.output.insert("end", "\n")
+
+    # -------------------------------------------------------------------------
+    # SEND SELECTED PLANNED COURSE TO MAIN SCHEDULE
+    # -------------------------------------------------------------------------
+    def send_to_main(self):
+        sel = self.course_list.curselection()
+        if not sel:
+            messagebox.showerror("Error", "Select a planned course to send.")
+            return
+
+        if current_sem is None:
+            messagebox.showerror("Error", "Select a year + semester in main window first.")
+            return
+
+        name = self.course_list.get(sel[0])  # plain course name
+        hrs = self.courses.get(name, 3)
+
+        # add to main semester using Course logic
+        new_course = Course(name, "CR")  # default grade "CR"; user can edit later
+        # override hours with planner's if needed
+        try:
+            new_course.hours = hrs
+        except Exception:
+            pass
+
+        current_sem.add_course(new_course)
+        load_courses_to_table()
+        messagebox.showinfo("Success", f"{name} added to current semester.")
+
 
 root.mainloop()
